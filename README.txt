@@ -1,4 +1,4 @@
-Model Replacer 0.3.3 (Peripeteia)
+Model Replacer 0.3.4 (Peripeteia)
 =================================
 
 Give weapons new models made in Blender: guns, magazines, attachments and

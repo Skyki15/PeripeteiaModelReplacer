@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using ModelReplacer.Gltf;
 using UnityEngine;
@@ -21,11 +22,12 @@ internal sealed class BuiltModel
 {
     public string Key;                // the item (prefab) name it was built for
     public HashSet<string> AnchorSet; // that item's part names
-    public Material Template;
+    public Material Template;         // the item's own material: copied only if there's no HDRP/Lit shader at all
     public Fitter.Target FitTarget;   // the item's own size and muzzle, for settings.txt "fit"
     public string Signature;          // what can't change while items show the model: its groups and material count
     public readonly List<Group> Groups = new();
     public Material[] Materials;      // one per sub-mesh, the same order in every group
+    public bool[] Fresh;              // per material: a new HDRP/Lit material (its features set by the mod), not a game copy
     public List<Texture2D> Textures = new();
     public int Version;
 }
@@ -37,15 +39,15 @@ internal sealed class BuiltModel
 /// one mesh that follows the item. Each glTF material becomes a sub-mesh. Coordinates go from glTF (right-handed,
 /// +Y up) to Unity (left-handed) by mirroring X; texture V is flipped.
 ///
-/// Materials are HDRP/Lit. The game puts a white _BaseColor override on every item renderer (a property block) and
-/// builds its first-person materials from _BaseColorMap, _NormalMap and _MaskMap only, so colour factors are baked
-/// into the textures and every material always has a base colour map and a mask map (metallic, occlusion,
-/// smoothness).
+/// Materials are HDRP/Lit, copies of one of the game's own (see <see cref="NewMaterial"/>). The game puts a white
+/// _BaseColor override on every item renderer (a property block) and builds its first-person materials from
+/// _MainTex/_BaseColorMap, _NormalMap and _MaskMap only, so colour factors are baked into the textures and every
+/// material always has a base colour map and a mask map (metallic, occlusion, smoothness).
 /// </summary>
 internal static class Builder
 {
     private static Shader _lit;
-    private static bool _litLooked;
+    private static bool _litLooked, _warnedNoLit;
 
     private static Shader Lit
     {
@@ -55,7 +57,6 @@ internal static class Builder
             {
                 _litLooked = true;
                 try { _lit = Shader.Find("HDRP/Lit"); } catch { _lit = null; }
-                if (_lit is null) Plugin.L.LogWarning("The HDRP/Lit shader wasn't found: models use a copy of the item's own material.");
             }
             return _lit;
         }
@@ -109,9 +110,13 @@ internal static class Builder
             foreach (var g in b.Groups)
                 if (groups.TryGetValue(g.Anchor ?? "", out var acc)) Fill(g.Mesh, acc, subCount);
             for (int i = 0; i < subCount; i++)
-                Setup(b.Materials[i], i < matCount ? s.Materials[i] : Default, s, e, cache, textures);
+                Setup(b.Materials[i], i < matCount ? s.Materials[i] : Default, s, e, cache, textures, b.Fresh[i]);
             foreach (var old in b.Textures)
-                if (Util.Alive(old)) UnityEngine.Object.Destroy(old);
+                if (Util.Alive(old))
+                {
+                    MaskMeans.Remove(old.Pointer);
+                    UnityEngine.Object.Destroy(old);
+                }
             b.Textures = textures;
             b.Version++;
         }
@@ -125,15 +130,17 @@ internal static class Builder
                 b.Groups.Add(new Group { Anchor = kv.Key.Length == 0 ? null : kv.Key, Mesh = mesh });
             }
             b.Materials = new Material[subCount];
+            b.Fresh = new bool[subCount];
             for (int i = 0; i < subCount; i++)
             {
                 var g = i < matCount ? s.Materials[i] : Default;
-                var m = NewMaterial(template);
+                var m = NewMaterial(template, g, s, e, out bool fresh);
                 if (m is null) return reuse;
                 m.name = Util.GameSafe($"MR {e.Name} {g.Name}");
                 m.hideFlags = HideFlags.HideAndDontSave;
-                Setup(m, g, s, e, cache, textures);
+                Setup(m, g, s, e, cache, textures, fresh);
                 b.Materials[i] = m;
+                b.Fresh[i] = fresh;
             }
             b.Textures = textures;
         }
@@ -142,7 +149,9 @@ internal static class Builder
         return b;
     }
 
-    private static readonly GMaterial Default = new() { Name = "default" };
+    // Parts without a material: plain white, not metal (glTF's default is a rough metal, which shows dark without
+    // reflections; Blender shows such parts as plain grey).
+    private static readonly GMaterial Default = new() { Name = "default", Metallic = 0f, Roughness = 0.6f };
 
     // ------------------------------------------------------------------ geometry
 
@@ -357,88 +366,243 @@ internal static class Builder
 
     // ------------------------------------------------------------------ materials
 
-    private static Material NewMaterial(Material template)
+    /// <summary>
+    /// A material for a glTF material, set up by <see cref="Setup"/>. The game build only has the HDRP/Lit shader
+    /// variants its own materials use (feature combinations nothing uses are stripped), so a new material asking for
+    /// another combination gets a variant without some of its features: without the mask map it showed its plain
+    /// metallic and smoothness, which were 1 - a black mirror where nothing is reflected, shiny metal elsewhere. So
+    /// the material is a copy of the game's HDRP/Lit material with the closest features (<see cref="Closest"/>),
+    /// features kept. Only if there's none it's a new HDRP/Lit material (<paramref name="fresh"/>: the features are
+    /// set here), and without that shader a copy of the item's own material.
+    /// </summary>
+    private static Material NewMaterial(Material itemMaterial, GMaterial g, GltfScene s, ModelEntry e, out bool fresh)
     {
+        fresh = false;
         try
         {
+            Material game = null;
+            try { game = Closest(Cutout(g), g.DoubleSided, Glows(Emission(g, e)) && Tex(s, g.EmissiveTex) != null); }
+            catch (Exception ex) { Util.Warn("material-copy", ex); }
+            if (game is not null) return new Material(game);
+            fresh = true;
             var lit = Lit;
             if (lit is not null) return new Material(lit);
-            if (Util.Alive(template)) return new Material(template);
+            if (!_warnedNoLit)
+            {
+                _warnedNoLit = true;
+                Plugin.L.LogWarning("The HDRP/Lit shader wasn't found: models use a copy of the item's own material.");
+            }
+            if (Util.Alive(itemMaterial)) return new Material(itemMaterial);
         }
         catch (Exception ex) { Plugin.L.LogError($"Couldn't make a material: {ex.Message}"); }
         return null;
     }
 
-    private static void Setup(Material m, GMaterial g, GltfScene s, ModelEntry e, Dictionary<string, Texture2D> cache, List<Texture2D> made)
+    private static bool Cutout(GMaterial g) => g.AlphaMode is "MASK" or "BLEND";
+
+    /// <summary>HDRP's emission is in physical units: glTF's 0..1 emissive colour is scaled up to show as a glow.</summary>
+    private const float EmissionScale = 300f;
+
+    /// <summary>The emissive colour in HDRP's units, settings.txt's "emission" included (black: no glow).</summary>
+    private static Color Emission(GMaterial g, ModelEntry e)
+    {
+        float strength = Math.Max(0f, g.EmissiveStrength) * Math.Max(0f, e.Settings.Emission) * EmissionScale;
+        return new Color(g.Emissive[0] * strength, g.Emissive[1] * strength, g.Emissive[2] * strength, 1f);
+    }
+
+    private static bool Glows(Color c) => c.r > 0f || c.g > 0f || c.b > 0f;
+
+    private static readonly Dictionary<string, Material> ClosestFound = new();
+    private static readonly Dictionary<string, string> ClosestLogged = new();
+
+    // Features that change how a material looks or how it's mapped: a game material with any of them isn't copied.
+    private static readonly string[] Unwanted =
+    {
+        "_SURFACE_TYPE_TRANSPARENT", "_DETAIL_MAP", "_HEIGHTMAP", "_PIXEL_DISPLACEMENT", "_VERTEX_DISPLACEMENT",
+        "_TESSELLATION_DISPLACEMENT", "_DEPTHOFFSET_ON", "_MAPPING_PLANAR", "_MAPPING_TRIPLANAR",
+        "_EMISSIVE_MAPPING_PLANAR", "_EMISSIVE_MAPPING_TRIPLANAR", "_MATERIAL_FEATURE_SUBSURFACE_SCATTERING",
+        "_MATERIAL_FEATURE_TRANSMISSION", "_MATERIAL_FEATURE_ANISOTROPY", "_MATERIAL_FEATURE_IRIDESCENCE",
+        "_MATERIAL_FEATURE_SPECULAR_COLOR", "_MATERIAL_FEATURE_CLEAR_COAT", "_BENTNORMALMAP", "_TANGENTMAP",
+        "_ANISOTROPYMAP", "_SUBSURFACE_MASK_MAP", "_THICKNESSMAP", "_IRIDESCENCE_THICKNESSMAP", "_SPECULARCOLORMAP",
+        "_TRANSMITTANCECOLORMAP", "_REQUIRE_UV2", "_REQUIRE_UV3", "_ADD_PRECOMPUTED_VELOCITY",
+        "_NORMALMAP_TANGENT_SPACE1", "_LAYER_MASK_VERTEX_COLOR_MUL", "_LAYER_MASK_VERTEX_COLOR_ADD"
+    };
+
+    /// <summary>
+    /// The loaded HDRP/Lit game material with the features closest to these (looked up once per combination): a mask
+    /// map and a tangent space normal map above all, then alpha clip, two-sided and an emissive map as the model's
+    /// material wants them. Not taken: the mods' own materials (DontSave), see-through ones, ones with features that
+    /// change the look or the mapping, and ones of another kind than standard (_MaterialID 1).
+    /// </summary>
+    private static Material Closest(bool cut, bool twoSided, bool glowMap)
+    {
+        string key = (cut ? "alpha clip" : "opaque") + (twoSided ? ", two-sided" : "") + (glowMap ? ", glowing" : "");
+        if (ClosestFound.TryGetValue(key, out var known) && Util.Alive(known)) return known;
+        Material best = null;
+        string bestName = null, bestFeatures = null;
+        int bestScore = 0;
+        var lit = Lit;
+        foreach (var obj in Resources.FindObjectsOfTypeAll(Il2CppType.Of<Material>()))
+        {
+            try
+            {
+                var m = obj?.TryCast<Material>();
+                if (!Util.Alive(m) || (m.hideFlags & HideFlags.DontSave) != 0) continue;
+                var sh = m.shader;
+                if (!Util.Alive(sh) || (lit is not null ? sh.Pointer != lit.Pointer : sh.name != "HDRP/Lit") || m.renderQueue >= 2500) continue;
+                var kw = new HashSet<string>(StringComparer.Ordinal);
+                var list = m.shaderKeywords;
+                if (list is not null)
+                    foreach (var k in list)
+                        if (!string.IsNullOrEmpty(k)) kw.Add(k);
+                if (Unwanted.Any(kw.Contains)) continue;
+                bool normal = kw.Contains("_NORMALMAP"), tangent = kw.Contains("_NORMALMAP_TANGENT_SPACE");
+                if (normal && !tangent) continue; // an object space normal map (it reads _NormalMapOS, not the model's)
+                if (m.HasProperty("_MaterialID") && Math.Abs(m.GetFloat("_MaterialID") - 1f) > 0.01f) continue;
+                int score = (kw.Contains("_MASKMAP") ? 20 : 0) + (normal ? 20 : 0) + (tangent ? 10 : 0)
+                            + (kw.Contains("_ALPHATEST_ON") == cut ? 6 : -2)
+                            + (kw.Contains("_DOUBLESIDED_ON") == twoSided ? 3 : -1)
+                            + (kw.Contains("_EMISSIVE_COLOR_MAP") == glowMap ? 3 : -1);
+                if (score <= 0 || score < bestScore) continue;
+                string name = m.name ?? "";
+                // Equal scores: the first name in order, so the same game material is taken every time.
+                if (score == bestScore && best is not null && string.CompareOrdinal(name, bestName) >= 0) continue;
+                best = m;
+                bestScore = score;
+                bestName = name;
+                bestFeatures = string.Join(" ", kw.OrderBy(k => k, StringComparer.Ordinal));
+            }
+            catch { }
+        }
+        ClosestFound[key] = best;
+        string chosen = best is not null ? bestName : "";
+        if (!ClosestLogged.TryGetValue(key, out var logged) || logged != chosen)
+        {
+            ClosestLogged[key] = chosen;
+            Plugin.L.LogInfo(best is not null
+                ? $"Model materials ({key}) are copies of the game's material '{bestName}' (features: {bestFeatures})."
+                : $"Model materials ({key}): no HDRP/Lit material of the game's to copy is loaded; a new one is made (it may look too shiny).");
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Gives a material the model's textures and values. A copy of a game material (not <paramref name="fresh"/>)
+    /// keeps its features: only alpha clip and the emissive map are switched on where the model needs them, and what
+    /// it has but the model doesn't is made to do nothing (a cutoff of 0, no glow, a flat normal map).
+    /// </summary>
+    private static void Setup(Material m, GMaterial g, GltfScene s, ModelEntry e, Dictionary<string, Texture2D> cache, List<Texture2D> made, bool fresh)
     {
         var baseTex = BaseColor(g, s, e, cache, made);
         var mask = Mask(g, s, e, cache, made);
         var normal = Normal(g, s, e, cache, made);
         var emissive = g.EmissiveTex >= 0 ? Plain(g.EmissiveTex, false, "emissive", s, e, cache, made) : null;
 
-        m.SetTexture("_BaseColorMap", baseTex);
-        m.SetColor("_BaseColor", Color.white);
+        // Only slots the shader has, with no tiling or offset left over from the game material it's a copy of.
+        void Map(string name, Texture t)
+        {
+            if (!m.HasProperty(name)) return;
+            m.SetTexture(name, t);
+            m.SetTextureScale(name, Vector2.one);
+            m.SetTextureOffset(name, Vector2.zero);
+        }
+        void Num(string name, float v)
+        {
+            if (m.HasProperty(name)) m.SetFloat(name, v);
+        }
+        void Col(string name, Color c)
+        {
+            if (m.HasProperty(name)) m.SetColor(name, c);
+        }
+        void Vec(string name, Vector4 v)
+        {
+            if (m.HasProperty(name)) m.SetVector(name, v);
+        }
+        var uv0 = new Vector4(1f, 0f, 0f, 0f); // the model's UVs (a copied material may map another UV set)
+
+        Map("_BaseColorMap", baseTex);
+        Col("_BaseColor", Color.white);
         // HDRP/Lit's hidden legacy slots, which Unity's editor keeps equal to the base colour: the game's first-person
         // material takes its colour texture from _MainTex (MaterialController.copyMaterialProperies), so an empty one
         // made the gun white in first person.
-        m.SetTexture("_MainTex", baseTex);
-        m.SetColor("_Color", Color.white);
-        m.SetTexture("_MaskMap", mask);
-        m.EnableKeyword("_MASKMAP");
-        m.SetFloat("_Metallic", 1f);
-        m.SetFloat("_Smoothness", 1f);
-        m.SetFloat("_MetallicRemapMin", 0f);
-        m.SetFloat("_MetallicRemapMax", 1f);
-        m.SetFloat("_SmoothnessRemapMin", 0f);
-        m.SetFloat("_SmoothnessRemapMax", 1f);
-        m.SetFloat("_AORemapMin", 0f);
-        m.SetFloat("_AORemapMax", 1f);
-        m.EnableKeyword("_NORMALMAP_TANGENT_SPACE");
-        if (normal is not null)
-        {
-            m.SetTexture("_NormalMap", normal);
-            m.SetFloat("_NormalScale", g.NormalScale);
-            m.EnableKeyword("_NORMALMAP");
-        }
-        else
-        {
-            m.SetTexture("_NormalMap", (Texture)null);
-            m.SetFloat("_NormalScale", 1f);
-            m.DisableKeyword("_NORMALMAP");
-        }
+        Map("_MainTex", baseTex);
+        Col("_Color", Color.white);
+        Num("_AlphaRemapMin", 0f);
+        Num("_AlphaRemapMax", 1f);
+        Num("_UVBase", 0f);
+        Vec("_UVMappingMask", uv0);
 
-        float strength = Math.Max(0f, g.EmissiveStrength) * Math.Max(0f, e.Settings.Emission) * EmissionScale;
-        var em = new Color(g.Emissive[0] * strength, g.Emissive[1] * strength, g.Emissive[2] * strength, 1f);
-        bool glows = em.r > 0f || em.g > 0f || em.b > 0f;
-        m.SetColor("_EmissiveColor", glows ? em : Color.black);
-        if (glows && emissive is not null)
-        {
-            m.SetTexture("_EmissiveColorMap", emissive);
-            m.EnableKeyword("_EMISSIVE_COLOR_MAP");
-        }
-        else
-        {
-            m.SetTexture("_EmissiveColorMap", (Texture)null);
-            m.DisableKeyword("_EMISSIVE_COLOR_MAP");
-        }
+        // Metallic, occlusion and smoothness come from the mask map (the first-person material always reads it).
+        // Where the shader variant doesn't, the plain values apply: the mask's average, not 1 (the black mirror).
+        Map("_MaskMap", mask);
+        if (fresh) m.EnableKeyword("_MASKMAP");
+        var (metal, smooth) = MaskMeans.TryGetValue(mask.Pointer, out var mean)
+            ? mean : (Math.Clamp(g.Metallic, 0f, 1f), Math.Clamp(1f - g.Roughness, 0f, 1f));
+        Num("_Metallic", metal);
+        Num("_Smoothness", smooth);
+        Num("_MetallicRemapMin", 0f);
+        Num("_MetallicRemapMax", 1f);
+        Num("_SmoothnessRemapMin", 0f);
+        Num("_SmoothnessRemapMax", 1f);
+        Num("_AORemapMin", 0f);
+        Num("_AORemapMax", 1f);
 
-        bool cutout = g.AlphaMode is "MASK" or "BLEND";
-        m.SetFloat("_AlphaCutoffEnable", cutout ? 1f : 0f);
-        m.SetFloat("_AlphaCutoff", g.AlphaMode == "MASK" ? g.AlphaCutoff : 0.5f);
+        // The model's normal map; a flat one where the material reads one and the model has none.
+        bool ownNormal = normal is not null;
+        if (fresh)
+        {
+            m.EnableKeyword("_NORMALMAP_TANGENT_SPACE");
+            if (ownNormal) m.EnableKeyword("_NORMALMAP");
+            else m.DisableKeyword("_NORMALMAP");
+        }
+        if (m.IsKeywordEnabled("_NORMALMAP")) normal ??= Flat(cache, made);
+        Map("_NormalMap", normal);
+        Num("_NormalScale", ownNormal ? g.NormalScale : 1f);
+
+        // Emission. The emissive map is switched on on a copy too: without it the whole part would glow.
+        var em = Emission(g, e);
+        bool glows = Glows(em);
+        bool glowMap = glows && emissive is not null;
+        Col("_EmissiveColor", glows ? em : Color.black);
+        Num("_EmissiveExposureWeight", 1f);
+        Num("_AlbedoAffectEmissive", 0f);
+        Map("_EmissiveColorMap", glowMap ? emissive : null);
+        Num("_UVEmissive", 0f);
+        Vec("_UVMappingMaskEmissive", uv0);
+        if (glowMap) m.EnableKeyword("_EMISSIVE_COLOR_MAP");
+        else if (fresh) m.DisableKeyword("_EMISSIVE_COLOR_MAP");
+
+        // Alpha clip where the model wants it; on a copy that has it but the model doesn't, a cutoff of 0 clips nothing.
+        bool cutout = Cutout(g);
+        float cutoff = cutout ? (g.AlphaMode == "MASK" ? g.AlphaCutoff : 0.5f) : 0f;
+        Num("_AlphaCutoffEnable", cutout ? 1f : 0f);
+        Num("_AlphaCutoff", cutoff);
+        Num("_AlphaCutoffShadow", cutoff);
+        Num("_UseShadowThreshold", 0f);
         if (cutout) m.EnableKeyword("_ALPHATEST_ON");
-        else m.DisableKeyword("_ALPHATEST_ON");
+        else if (fresh) m.DisableKeyword("_ALPHATEST_ON");
 
-        m.SetFloat("_DoubleSidedEnable", g.DoubleSided ? 1f : 0f);
-        m.SetFloat("_CullMode", g.DoubleSided ? 0f : 2f);
-        m.SetFloat("_CullModeForward", g.DoubleSided ? 0f : 2f);
-        m.SetFloat("_DoubleSidedNormalMode", 1f);
-        m.SetVector("_DoubleSidedConstants", new Vector4(1f, 1f, -1f, 0f));
-        if (g.DoubleSided) m.EnableKeyword("_DOUBLESIDED_ON");
-        else m.DisableKeyword("_DOUBLESIDED_ON");
+        // Two-sided: the culling as the model wants it (the feature itself only turns the back faces' normals round).
+        Num("_DoubleSidedEnable", g.DoubleSided ? 1f : 0f);
+        Num("_CullMode", g.DoubleSided ? 0f : 2f);
+        Num("_CullModeForward", g.DoubleSided ? 0f : 2f);
+        if (fresh)
+        {
+            Num("_DoubleSidedNormalMode", 1f);
+            Vec("_DoubleSidedConstants", new Vector4(1f, 1f, -1f, 0f));
+            if (g.DoubleSided) m.EnableKeyword("_DOUBLESIDED_ON");
+            else m.DisableKeyword("_DOUBLESIDED_ON");
+        }
     }
 
-    /// <summary>HDRP's emission is in physical units: glTF's 0..1 emissive colour is scaled up to show as a glow.</summary>
-    private const float EmissionScale = 300f;
+    /// <summary>A flat normal map, for a copied material that reads one where the model has none.</summary>
+    private static Texture2D Flat(Dictionary<string, Texture2D> cache, List<Texture2D> made)
+    {
+        if (cache.TryGetValue("flat", out var t) && Util.Alive(t)) return t;
+        t = Solid(new Color32(128, 128, 255, 255), true, "MR flat normal", made);
+        cache["flat"] = t;
+        return t;
+    }
 
     // ------------------------------------------------------------------ textures
 
@@ -540,6 +704,10 @@ internal static class Builder
         return result;
     }
 
+    /// <summary>What each mask map made holds on average (metallic, smoothness): the plain values, for a shader variant
+    /// that doesn't read the mask map.</summary>
+    private static readonly Dictionary<IntPtr, (float metal, float smooth)> MaskMeans = new();
+
     /// <summary>HDRP's mask map: R metallic, G occlusion, B unused, A smoothness (from glTF's roughness).</summary>
     private static Texture2D Mask(GMaterial g, GltfScene s, ModelEntry e, Dictionary<string, Texture2D> cache, List<Texture2D> made)
     {
@@ -547,6 +715,7 @@ internal static class Builder
         var aoT = Tex(s, g.OcclusionTex);
         string key = $"mask:{(mrT != null ? mrT.Image : -1)}:{(aoT != null ? aoT.Image : -1)}:{g.Metallic}:{g.Roughness}:{g.OcclusionStrength}";
         if (cache.TryGetValue(key, out var hit)) return hit;
+        var mean = (Math.Clamp(g.Metallic, 0f, 1f), Math.Clamp(1f - g.Roughness, 0f, 1f));
         Texture2D result;
         if (mrT == null && aoT == null)
         {
@@ -569,6 +738,7 @@ internal static class Builder
                 int aw = ao?.width ?? 1, ah = ao?.height ?? 1;
                 var outPx = new Il2CppStructArray<Color32>(w * h);
                 float str = Math.Clamp(g.OcclusionStrength, 0f, 1f);
+                double sumMetal = 0, sumSmooth = 0;
                 for (int y = 0; y < h; y++)
                 {
                     int ay = ao is null ? 0 : Math.Min(ah - 1, (int)((y + 0.5f) * ah / h));
@@ -588,8 +758,12 @@ internal static class Builder
                             occ = 1f + str * (pao[ay * aw + ax].r / 255f - 1f);
                         }
                         outPx[i] = new Color32(Byte(metal), Byte(occ), 0, Byte(1f - rough));
+                        sumMetal += Math.Clamp(metal, 0f, 1f);
+                        sumSmooth += Math.Clamp(1f - rough, 0f, 1f);
                     }
                 }
+                double count = Math.Max(1.0, (double)w * h);
+                mean = ((float)(sumMetal / count), (float)(sumSmooth / count));
                 result = new Texture2D(w, h, TextureFormat.RGBA32, true, true) { name = Util.GameSafe($"MR {e.Name} {g.Name} mask"), hideFlags = HideFlags.HideAndDontSave };
                 result.SetPixels32(outPx);
                 Sampling(result, mrT ?? aoT);
@@ -599,6 +773,7 @@ internal static class Builder
             if (mr is not null) UnityEngine.Object.Destroy(mr);
             if (ao is not null && ao != mr) UnityEngine.Object.Destroy(ao);
         }
+        MaskMeans[result.Pointer] = mean;
         cache[key] = result;
         return result;
     }

@@ -22,7 +22,7 @@ public class Plugin : BasePlugin
 {
     public const string Guid = "community.peripeteia.modelreplacer";
     public const string Name = "Model Replacer";
-    public const string Version = "0.3.3";
+    public const string Version = "0.3.4";
 
     internal static ManualLogSource L;
     internal static string Dir;
