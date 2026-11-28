@@ -22,7 +22,7 @@ public class Plugin : BasePlugin
 {
     public const string Guid = "community.peripeteia.modelreplacer";
     public const string Name = "Model Replacer";
-    public const string Version = "0.2.3";
+    public const string Version = "0.3.3";
 
     internal static ManualLogSource L;
     internal static string Dir;
@@ -69,5 +69,10 @@ public class ReplacerBehaviour : MonoBehaviour
         try { Library.Tick(); } catch (Exception e) { Util.Warn("models", e); }
         try { Exporter.Tick(); } catch (Exception e) { Util.Warn("export", e); }
         try { Replacer.Tick(); } catch (Exception e) { Util.Warn("items", e); }
+    }
+
+    public void LateUpdate()
+    {
+        try { Replacer.LateTick(); } catch (Exception e) { Util.Warn("items-late", e); }
     }
 }

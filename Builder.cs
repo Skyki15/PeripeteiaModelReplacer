@@ -22,6 +22,7 @@ internal sealed class BuiltModel
     public string Key;                // the item (prefab) name it was built for
     public HashSet<string> AnchorSet; // that item's part names
     public Material Template;
+    public Fitter.Target FitTarget;   // the item's own size and muzzle, for settings.txt "fit"
     public string Signature;          // what can't change while items show the model: its groups and material count
     public readonly List<Group> Groups = new();
     public Material[] Materials;      // one per sub-mesh, the same order in every group
@@ -62,7 +63,7 @@ internal static class Builder
 
     // ------------------------------------------------------------------ the whole model
 
-    public static BuiltModel Build(ModelEntry e, string key, HashSet<string> anchors, Material template, BuiltModel reuse)
+    public static BuiltModel Build(ModelEntry e, string key, HashSet<string> anchors, Material template, BuiltModel reuse, Fitter.Target target)
     {
         var s = e.Scene;
         if (s == null) return reuse;
@@ -72,6 +73,30 @@ internal static class Builder
         int subCount = matCount + (needDefault ? 1 : 0);
 
         var groups = Collect(s, anchors, subCount, matCount);
+        target ??= reuse?.FitTarget;
+        if (e.Settings.Fit != FitMode.None && groups.TryGetValue("", out var rootAcc))
+        {
+            var fit = Fitter.Compute(target, rootAcc.P, e.Settings.Fit == FitMode.Reversed, out string how);
+            if (fit != null)
+            {
+                Apply(rootAcc, fit);
+                string follows = "";
+                if (target?.Body != null && target.BodyFromItem != null && !groups.ContainsKey(target.Body))
+                {
+                    // Into the space of the part the hand holds, so the model moves with it (reloads): the settings'
+                    // offset, rotation and scale (normally on the model's holder) are applied here first.
+                    var st = e.Settings;
+                    var q = Quaternion.Euler(st.Rotation);
+                    Apply(rootAcc, M.Trs(new[] { -st.Offset.x, st.Offset.y, st.Offset.z }, new[] { q.x, -q.y, -q.z, q.w }, new[] { st.Scale.x, st.Scale.y, st.Scale.z }));
+                    Apply(rootAcc, target.BodyFromItem);
+                    groups.Remove("");
+                    groups[target.Body] = rootAcc;
+                    follows = $"; it follows '{target.Body}', the part the hand holds";
+                }
+                Plugin.L.LogInfo($"Model '{e.Name}' fitted onto '{key}': {how}{follows}.");
+            }
+            else Plugin.L.LogWarning($"Model '{e.Name}': fit is on, but '{key}' gives nothing to fit it to; it's placed as modelled.");
+        }
         string signature = string.Join("|", groups.Keys.OrderBy(k => k, StringComparer.Ordinal)) + "#" + subCount;
 
         var textures = new List<Texture2D>();
@@ -92,7 +117,7 @@ internal static class Builder
         }
         else
         {
-            b = new BuiltModel { Key = key, AnchorSet = anchors, Template = template, Signature = signature, Version = (reuse?.Version ?? 0) + 1 };
+            b = new BuiltModel { Key = key, AnchorSet = anchors, Template = template, FitTarget = target, Signature = signature, Version = (reuse?.Version ?? 0) + 1 };
             foreach (var kv in groups.OrderBy(k => k.Key, StringComparer.Ordinal))
             {
                 var mesh = new Mesh { name = Util.GameSafe($"MR {e.Name} {(kv.Key.Length == 0 ? "body" : kv.Key)}"), hideFlags = HideFlags.HideAndDontSave };
@@ -215,6 +240,20 @@ internal static class Builder
                 if (mirrored) { list.Add(i2); list.Add(i1); }
                 else { list.Add(i1); list.Add(i2); }
             }
+        }
+    }
+
+    /// <summary>Moves the model's own part (glTF space) by a fitting transform: rotation, uniform scale, translation.</summary>
+    private static void Apply(Accum a, double[] m)
+    {
+        for (int i = 0; i < a.Count; i++)
+        {
+            var (x, y, z) = M.Point(m, a.P[3 * i], a.P[3 * i + 1], a.P[3 * i + 2]);
+            a.P[3 * i] = (float)x; a.P[3 * i + 1] = (float)y; a.P[3 * i + 2] = (float)z;
+            var (nx, ny, nz) = M.Norm(M.Vector(m, a.N[3 * i], a.N[3 * i + 1], a.N[3 * i + 2]));
+            a.N[3 * i] = (float)nx; a.N[3 * i + 1] = (float)ny; a.N[3 * i + 2] = (float)nz;
+            var (tx, ty, tz) = M.Norm(M.Vector(m, a.T[4 * i], a.T[4 * i + 1], a.T[4 * i + 2]));
+            if (!a.MissingTangents) { a.T[4 * i] = (float)tx; a.T[4 * i + 1] = (float)ty; a.T[4 * i + 2] = (float)tz; }
         }
     }
 

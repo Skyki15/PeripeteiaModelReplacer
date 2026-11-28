@@ -34,6 +34,20 @@ internal static class Util
         return false;
     }
 
+    /// <summary>The first object under <paramref name="t"/> with this name (depth first), as the game finds its gun points.</summary>
+    public static Transform FindDeep(Transform t, string name, int depth = 0)
+    {
+        if (depth > 64) return null;
+        for (int i = 0; i < t.childCount; i++)
+        {
+            var c = t.GetChild(i);
+            if (c.name == name) return c;
+            var r = FindDeep(c, name, depth + 1);
+            if (r is not null) return r;
+        }
+        return null;
+    }
+
     /// <summary>Logs a warning at most once every 10 seconds per key.</summary>
     public static void Warn(string key, Exception e)
     {

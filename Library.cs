@@ -8,6 +8,9 @@ using UnityEngine;
 
 namespace ModelReplacer;
 
+/// <summary>How a model is placed on its item: as modelled (None), or fitted by the mod (see Fitter).</summary>
+internal enum FitMode { None, Auto, Reversed }
+
 /// <summary>A model folder's settings.txt (all optional).</summary>
 internal sealed class ModelSettings
 {
@@ -17,6 +20,8 @@ internal sealed class ModelSettings
     public Vector3 Scale = Vector3.one;
     public readonly HashSet<string> Keep = new(StringComparer.OrdinalIgnoreCase); // original parts left visible
     public float Emission = 1f;                                 // glow strength multiplier
+    public FitMode Fit = FitMode.None;                          // fit the model onto the item by itself
+    public bool HideMagazine;                                   // don't draw the magazine while it's in this gun
 
     public static ModelSettings Read(string folder, string folderName)
     {
@@ -45,6 +50,17 @@ internal sealed class ModelSettings
                         case "scale": s.Scale = Vec(val, 1f); break;
                         case "keep": foreach (var k in List(val)) s.Keep.Add(k); break;
                         case "emission": s.Emission = Num(val); break;
+                        case "magazine":
+                            s.HideMagazine = val.Trim().ToLowerInvariant() is "hide" or "hidden" or "no" or "off" or "none";
+                            break;
+                        case "fit":
+                            s.Fit = val.Trim().ToLowerInvariant() switch
+                            {
+                                "auto" or "yes" or "on" => FitMode.Auto,
+                                "reversed" or "auto reversed" or "reverse" => FitMode.Reversed,
+                                _ => FitMode.None
+                            };
+                            break;
                         default: Plugin.L.LogWarning($"{folderName}\\settings.txt: unknown setting '{key}'"); break;
                     }
                 }
@@ -88,7 +104,7 @@ internal sealed class ModelEntry
         try
         {
             var t0 = DateTime.UtcNow;
-            Scene = GltfReader.Load(File);
+            Scene = File.EndsWith(".obj", StringComparison.OrdinalIgnoreCase) ? ObjReader.Load(File) : GltfReader.Load(File);
             int tris = Scene.Meshes.Sum(m => m.Primitives.Sum(p => p.Indices.Length / 3));
             Plugin.L.LogInfo($"Model '{Name}': {Path.GetFileName(File)} read, {Scene.Nodes.Count} node(s), {Scene.Meshes.Count} mesh(es), {tris} triangles, {Scene.Materials.Count} material(s), {Scene.Images.Count} image(s) ({(DateTime.UtcNow - t0).TotalMilliseconds:0} ms).");
             foreach (var w in Scene.Warnings) Plugin.L.LogWarning($"Model '{Name}': {w}");
@@ -129,12 +145,13 @@ internal static class Library
 
     private static string ModelFile(string dir)
     {
-        foreach (var n in new[] { "model.glb", "model.gltf" })
+        foreach (var n in new[] { "model.glb", "model.gltf", "model.obj" })
         {
             string p = Path.Combine(dir, n);
             if (System.IO.File.Exists(p)) return p;
         }
-        var files = Directory.GetFiles(dir, "*.glb").Concat(Directory.GetFiles(dir, "*.gltf")).OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+        var files = Directory.GetFiles(dir, "*.glb").Concat(Directory.GetFiles(dir, "*.gltf")).Concat(Directory.GetFiles(dir, "*.obj"))
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
         return files.Count > 0 ? files[0] : null;
     }
 

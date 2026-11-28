@@ -1,9 +1,9 @@
-Model Replacer 0.2.3 (Peripeteia)
+Model Replacer 0.3.3 (Peripeteia)
 =================================
 
 Give weapons new models made in Blender: guns, magazines, attachments and
-melee weapons. No Unity needed, the mod loads glTF files (.glb) while the
-game runs. Only the look changes: damage, the muzzle, the hands, the
+melee weapons. No Unity needed, the mod loads glTF (.glb) and OBJ files
+while the game runs. Only the look changes: damage, the muzzle, the hands, the
 animations and everything else stay the game's own. Enemies' guns use the
 new models too.
 
@@ -15,6 +15,30 @@ Put the folders of a model pack into
 Each folder replaces one item, for example Models\Makarov\model.glb.
 Weapons that are already in the level keep their old look until they're
 spawned again (reload the save or the level).
+
+
+QUICK START WITH A DOWNLOADED MODEL
+-----------------------------------
+Many free gun models come as .obj files (with a .mtl file for colours) or
+as .glb. Without Blender:
+1. Make a folder in Models named after the gun to replace, for example
+   Models\Makarov (names: see FOR MODDERS, step 1, or use the name the
+   game shows).
+2. Put the model in it (the .obj together with its .mtl and textures, or
+   the .glb).
+3. Put a text file settings.txt next to it with the line
+       fit = auto
+   The mod then fits the model onto the gun by itself: it turns the
+   barrel to where the gun's muzzle is, scales it to the gun's length and
+   lines up the front and the top. If the gun ends up the wrong way round,
+   write "fit = reversed" instead. Fine-tune with offset, rotation and
+   scale (see SETTINGS.TXT). If the model has its magazine built in, add
+   the line "magazine = hide": the game's own magazine then isn't drawn
+   while it's in the gun (it would show next to the new grip).
+The model should stand upright (+Y up), as almost all models do. A fitted
+model moves with the part of the gun the hand holds, so it stays in the
+hand when reloading; its own parts don't move (the slide stays put): for
+that, make the model on the reference files (FOR MODDERS).
 
 
 FOR MODDERS
@@ -60,6 +84,10 @@ FOR MODDERS
    or removing parts that follow one of the item's parts, or adding or
    removing materials, only shows on weapons spawned after the change.
 
+OBJ models: the .mtl colours (Kd), transparency (d), shininess (Ns) and
+textures (map_Kd, map_Bump) are used; parts can't follow the item's
+animated parts (OBJ has no empties).
+
 Materials: Blender's Principled BSDF with PNG or JPG textures: base
 colour, metallic, roughness, normal map, ambient occlusion, emission, and
 alpha clip (cut-out). Colour values are baked into the textures.
@@ -81,6 +109,12 @@ Optional, next to model.glb. All lines are optional:
     keep     = Slide       original parts to leave visible (part names
                            as in the reference file)
     emission = 1           strength of emissive (glowing) materials
+    fit      = auto        fit the model onto the item by itself (see
+                           QUICK START); "reversed" turns it round.
+                           Leave it out for models made on the reference
+                           files: they're already in place
+    magazine = hide        don't draw the game's magazine while it's in
+                           the gun (for models with their own magazine)
 
 
 SETTINGS

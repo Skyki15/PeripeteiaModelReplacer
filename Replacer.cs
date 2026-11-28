@@ -18,6 +18,8 @@ internal sealed class Instance
     public readonly List<GameObject> Objects = new();
     public readonly List<(MeshFilter mf, Mesh mesh)> Emptied = new();
     public readonly List<SkinnedMeshRenderer> Hidden = new();
+    public readonly List<Renderer> HiddenMags = new(); // renderers of magazines in this gun (settings.txt "magazine = hide")
+    public readonly List<Renderer> HiddenCopyMags = new(); // the same in the gun's inventory and preview copies
 }
 
 /// <summary>
@@ -99,6 +101,60 @@ internal static class Replacer
         name == "ShadowCopy" || name.IndexOf("Reticle", StringComparison.OrdinalIgnoreCase) >= 0
         || name.IndexOf("SightPoint", StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("Laser", StringComparison.OrdinalIgnoreCase) >= 0;
 
+    /// <summary>
+    /// What "fit = auto" fits a model onto: the corners of the item's own meshes' boxes and its Muzzle and Back
+    /// points, in the item's space as glTF sees it (X mirrored). Taken before the item's meshes are hidden.
+    /// </summary>
+    private static Gltf.Fitter.Target FitTargetOf(Transform root, List<(string name, Transform t)> parts)
+    {
+        var t = new Gltf.Fitter.Target();
+        double[] G(Vector3 v) => new double[] { -v.x, v.y, v.z };
+        try
+        {
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (!Util.Alive(r) || Functional(r.transform.name) || InOtherItem(r.transform, root)) continue;
+                Mesh mesh = null;
+                if (r.TryCast<MeshRenderer>() is not null) { var mf = r.GetComponent<MeshFilter>(); if (Util.Alive(mf)) mesh = mf.sharedMesh; }
+                else if (r.TryCast<SkinnedMeshRenderer>() is { } smr) mesh = smr.sharedMesh;
+                if (!Util.Alive(mesh) || mesh.Pointer == Empty.Pointer) continue;
+                var b = mesh.bounds;
+                for (int i = 0; i < 8; i++)
+                {
+                    var c = b.center + Vector3.Scale(b.extents, new Vector3((i & 1) == 0 ? -1 : 1, (i & 2) == 0 ? -1 : 1, (i & 4) == 0 ? -1 : 1));
+                    t.Points.Add(G(root.InverseTransformPoint(r.transform.TransformPoint(c))));
+                }
+            }
+            var muzzle = Util.FindDeep(root, "Muzzle");
+            var back = Util.FindDeep(root, "Back");
+            if (muzzle is not null && back is not null)
+            {
+                t.Muzzle = G(root.InverseTransformPoint(muzzle.position));
+                t.Back = G(root.InverseTransformPoint(back.position));
+            }
+            // The part the right hand holds (the game puts the hand on GrabPoint): reload animations move it, and a
+            // fitted model follows it so it stays in the hand.
+            var grip = Util.FindDeep(root, "GrabPoint");
+            var body = grip?.parent;
+            if (body is not null && Util.Alive(body) && body.Pointer != root.Pointer)
+                foreach (var (name, pt) in parts)
+                    if (pt.Pointer == body.Pointer)
+                    {
+                        var m = (root.worldToLocalMatrix * body.localToWorldMatrix).inverse; // item space -> body space
+                        // To glTF's axes (X mirrored on both sides), column-major.
+                        var g = new double[16];
+                        for (int c = 0; c < 4; c++)
+                            for (int r = 0; r < 4; r++)
+                                g[c * 4 + r] = m[r, c] * (r == 0 ? -1 : 1) * (c == 0 ? -1 : 1);
+                        t.Body = name;
+                        t.BodyFromItem = g;
+                        break;
+                    }
+        }
+        catch (Exception e) { Util.Warn("fit-target", e); }
+        return t;
+    }
+
     private static Material TemplateOf(Transform root)
     {
         foreach (var r in root.GetComponentsInChildren<Renderer>(true))
@@ -127,7 +183,7 @@ internal static class Replacer
         if (!entry.Built.TryGetValue(key, out var built) || built == null)
         {
             var anchors = new HashSet<string>(parts.Select(p => p.name), StringComparer.Ordinal);
-            built = Builder.Build(entry, key, anchors, TemplateOf(root), null);
+            built = Builder.Build(entry, key, anchors, TemplateOf(root), null, FitTargetOf(root, parts));
             if (built == null) return;
             entry.Built[key] = built;
         }
@@ -269,6 +325,85 @@ internal static class Replacer
 
     // ------------------------------------------------------------------ live updates
 
+    /// <summary>
+    /// Magazines are items of their own that the game puts in the gun (and takes out to reload), with their own
+    /// model where the original gun's magazine sits. A downloaded model usually has its magazine built in and its
+    /// grip elsewhere, so the game's magazine would show next to it: with "magazine = hide" it isn't drawn while it's
+    /// in the gun, and is drawn again as soon as it leaves (dropped, in the inventory, in the other hand).
+    /// </summary>
+    private static void Magazines(Instance inst)
+    {
+        var root = Util.Alive(inst.Item) ? inst.Item.transform : null;
+        bool hide = root is not null && Plugin.Enabled.Value && inst.Entry.Settings.HideMagazine;
+        // Show again what left the gun (or everything, when the setting is off).
+        for (int i = inst.HiddenMags.Count - 1; i >= 0; i--)
+        {
+            var r = inst.HiddenMags[i];
+            if (!Util.Alive(r)) { inst.HiddenMags.RemoveAt(i); continue; }
+            if (hide && Util.IsUnder(r.transform, root)) continue;
+            r.forceRenderingOff = false;
+            inst.HiddenMags.RemoveAt(i);
+        }
+        if (!hide)
+        {
+            foreach (var r in inst.HiddenCopyMags)
+                if (Util.Alive(r)) r.forceRenderingOff = false;
+            inst.HiddenCopyMags.Clear();
+            return;
+        }
+        var copies = new List<Transform>();
+        foreach (var c in new[] { inst.Item.InventoryCopy, inst.Item.previewCopy })
+            if (c is not null && Util.Alive(c) && c.Pointer != root.Pointer) copies.Add(c);
+        foreach (var box in root.GetComponentsInChildren<ammobox>(true))
+        {
+            if (!Util.Alive(box) || box.transform.Pointer == root.Pointer) continue;
+            // The inventory and preview copies are instances of the whole gun, magazine included: the same object
+            // there (same path under the gun, else the same name) is hidden too.
+            if (copies.Count > 0)
+            {
+                string path = PathUnder(root, box.transform);
+                foreach (var copy in copies)
+                {
+                    var twin = (path != null ? copy.Find(path) : null) ?? Util.FindDeep(copy, box.gameObject.name);
+                    if (twin is null || !Util.Alive(twin)) continue;
+                    foreach (var r in twin.GetComponentsInChildren<Renderer>(true))
+                    {
+                        if (!Util.Alive(r) || r.forceRenderingOff) continue;
+                        r.forceRenderingOff = true;
+                        inst.HiddenCopyMags.Add(r);
+                    }
+                }
+            }
+            int hidden = 0;
+            foreach (var r in box.GetComponentsInChildren<Renderer>(true))
+            {
+                if (!Util.Alive(r) || r.forceRenderingOff) continue;
+                r.forceRenderingOff = true;
+                inst.HiddenMags.Add(r);
+                hidden++;
+            }
+            if (hidden > 0 && Plugin.LogDetails.Value)
+                Plugin.L.LogInfo($"'{inst.Model.Key}': hid magazine '{box.gameObject.name}' ({hidden} part(s), under '{box.transform.parent?.name}').");
+        }
+    }
+
+    /// <summary>The path of <paramref name="t"/> under <paramref name="root"/> ("Receiver/MagPoint/Makarov Mag"), or null.</summary>
+    private static string PathUnder(Transform root, Transform t)
+    {
+        var names = new List<string>();
+        for (var p = t; p is not null && Util.Alive(p); p = p.parent)
+        {
+            if (p.Pointer == root.Pointer)
+            {
+                names.Reverse();
+                return string.Join("/", names);
+            }
+            names.Add(p.name);
+            if (names.Count > 64) break;
+        }
+        return null;
+    }
+
     /// <summary>A model's files changed: rebuild it, in place where the items' renderers can stay as they are.</summary>
     public static void ModelChanged(ModelEntry entry)
     {
@@ -276,7 +411,7 @@ internal static class Replacer
         {
             var old = kv.Value;
             BuiltModel nb;
-            try { nb = Builder.Build(entry, kv.Key, old.AnchorSet, old.Template, old); }
+            try { nb = Builder.Build(entry, kv.Key, old.AnchorSet, old.Template, old, old.FitTarget); }
             catch (Exception e) { Plugin.L.LogError($"Model '{entry.Name}' couldn't be rebuilt: {e.Message}"); continue; }
             if (nb == old)
             {
@@ -346,6 +481,17 @@ internal static class Replacer
         T("_EmissiveColorMap", "_EmissiveColorMap");
         foreach (var f in new[] { "_NormalScale", "_AlphaCutoffEnable", "_AlphaCutoff", "_MetallicRemapMin", "_MetallicRemapMax", "_SmoothnessRemapMin", "_SmoothnessRemapMax" }) F(f);
         if (src.HasProperty("_EmissiveColor") && d.HasProperty("_EmissiveColor")) d.SetColor("_EmissiveColor", src.GetColor("_EmissiveColor"));
+    }
+
+    /// <summary>Every frame, after the game's own updates (a magazine just put in never shows): magazine hiding.</summary>
+    public static void LateTick()
+    {
+        foreach (var inst in Live.Values)
+        {
+            if (inst.HiddenMags.Count == 0 && !inst.Entry.Settings.HideMagazine) continue;
+            try { Magazines(inst); }
+            catch (Exception e) { Util.Warn("magazine", e); }
+        }
     }
 
     /// <summary>Every frame: forgets items that are gone.</summary>
